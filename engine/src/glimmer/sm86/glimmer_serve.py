@@ -58,6 +58,54 @@ class ChatFormat:
         return channels.finish()[0]
 
 
+def _number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def timings_from_row(row, prompt_tokens, generated):
+    """`timings` in llama.cpp's names, from the engine's final row.
+
+    The engine reports durations in seconds (`pp_s` prefill, `seconds` decode);
+    rates are derived here. The engine's own keys (`pp_s`, `seconds`, `tok_s`,
+    `cached_tokens`, `rounds`, `tau`, `ms`, `prefill`, …) are kept alongside
+    the llama.cpp names, so existing clients keep reading them. `draft_n` is
+    not reported by the engine, so only `draft_n_accepted` is given:
+    (generated - 1) - rounds, omitted if negative. The decode rate matches
+    the runner's `tok_s`: (generated - 1) / seconds, first token to last, so
+    a one-token reply has no rate.
+    """
+    timings = {key: value for key, value in row.items() if key != "ids"}
+    cache_n = int(row.get("cached_tokens") or 0)
+    cache_n = max(0, min(cache_n, prompt_tokens))
+    prompt_n = prompt_tokens - cache_n
+    pp_s, seconds = _number(row.get("pp_s")), _number(row.get("seconds"))
+    prompt_ms = round(pp_s * 1000, 1) if pp_s is not None else None
+    predicted_ms = round(seconds * 1000, 1) if seconds is not None else None
+    if pp_s is not None:
+        timings["prefill_ms"] = pp_s * 1000
+    timings.update({"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": prompt_ms,
+                    "prompt_per_token_ms": round(prompt_ms / prompt_n, 3)
+                    if prompt_n and prompt_ms is not None else None,
+                    "prompt_per_second": round(prompt_n / pp_s, 1)
+                    if prompt_n and pp_s and pp_s > 0 else None,
+                    "predicted_n": generated, "predicted_ms": predicted_ms,
+                    "predicted_per_token_ms": round(seconds * 1000 / (generated - 1), 3)
+                    if generated > 1 and seconds is not None else None,
+                    "predicted_per_second": round((generated - 1) / seconds, 1)
+                    if generated > 1 and seconds and seconds > 0 else None})
+    rounds = row.get("rounds")
+    if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 0 and generated > 1:
+        accepted = (generated - 1) - rounds
+        if accepted >= 0:
+            timings["draft_n_accepted"] = accepted
+        timings["draft_rounds"] = rounds
+    if _number(row.get("ms")) is not None:
+        timings["ms_per_round"] = row["ms"]
+    if isinstance(row.get("prefill"), int) and not isinstance(row.get("prefill"), bool):
+        timings["prefill_chunk"] = row["prefill"]
+    return timings
+
+
 class Runner:
     def __init__(self, args):
         self.args = args
@@ -198,20 +246,21 @@ class Runner:
         if not params["stream"]:
             channels.feed(self.format.tok.decode(output, skip_special_tokens=False))
         message, finish = channels.finish()
+        timings = timings_from_row(row, len(ids), len(output))
         usage = dict(prompt_tokens=len(ids), completion_tokens=len(output),
                      total_tokens=len(ids) + len(output),
-                     prompt_tokens_details=dict(cached_tokens=row["cached_tokens"]))
-        row["prefill_ms"] = row["pp_s"] * 1000
+                     prompt_tokens_details=dict(cached_tokens=timings["cache_n"]))
         if urls:
-            row.update(vision_stats)
+            timings.update(vision_stats)
         if stream:
-            chunk({}, finish)
+            send(dict(**meta, object="chat.completion.chunk",
+                      choices=[dict(index=0, delta={}, finish_reason=finish)], timings=timings))
             if opts.get("include_usage"):
-                send(dict(**meta, object="chat.completion.chunk", choices=[], usage=usage, timings=row))
+                send(dict(**meta, object="chat.completion.chunk", choices=[], usage=usage, timings=timings))
             return
         return dict(**meta, object="chat.completion",
                     choices=[dict(index=0, message=message, finish_reason=finish)],
-                    usage=usage, timings=row)
+                    usage=usage, timings=timings)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -304,8 +353,12 @@ def chat(runner, prompt):
         answer = choice["message"]["content"]
         print(answer, flush=True)
         stats = response["timings"]
-        print(f"{response['usage']['completion_tokens']} tokens, {stats['tok_s']:.2f} tok/s decode, "
-              f"{stats['wall_s']:.3f} s total, {choice['finish_reason']}", file=sys.stderr)
+        rate = stats.get("predicted_per_second")
+        print(f"{response['usage']['completion_tokens']} tokens, "
+              f"{rate:.2f} tok/s decode" if rate is not None else "decode rate unknown", end="", file=sys.stderr)
+        if stats.get("wall_s") is not None:
+            print(f", {stats['wall_s']:.3f} s total", end="", file=sys.stderr)
+        print(f", {choice['finish_reason']}", file=sys.stderr)
         if prompt is not None:
             return
         history.append(dict(role="assistant", content=answer))
