@@ -66,32 +66,39 @@ def timings_from_row(row, prompt_tokens, generated):
     """`timings` in llama.cpp's names, from the engine's final row.
 
     The engine reports durations in seconds (`pp_s` prefill, `seconds` decode);
-    rates are derived here. `draft_n` is not reported by the engine, so only
-    `draft_n_accepted` is given: (generated - 1) - rounds, omitted if negative.
+    rates are derived here. The engine's own keys (`pp_s`, `seconds`, `tok_s`,
+    `cached_tokens`, `rounds`, `tau`, `ms`, `prefill`, …) are kept alongside
+    the llama.cpp names, so existing clients keep reading them. `draft_n` is
+    not reported by the engine, so only `draft_n_accepted` is given:
+    (generated - 1) - rounds, omitted if negative. The decode rate matches
+    the runner's `tok_s`: (generated - 1) / seconds, first token to last, so
+    a one-token reply has no rate.
     """
+    timings = {key: value for key, value in row.items() if key != "ids"}
     cache_n = int(row.get("cached_tokens") or 0)
     cache_n = max(0, min(cache_n, prompt_tokens))
     prompt_n = prompt_tokens - cache_n
     pp_s, seconds = _number(row.get("pp_s")), _number(row.get("seconds"))
     prompt_ms = round(pp_s * 1000, 1) if pp_s is not None else None
     predicted_ms = round(seconds * 1000, 1) if seconds is not None else None
-    timings = {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": prompt_ms,
-               "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n and prompt_ms is not None else None,
-               "prompt_per_second": round(prompt_n / pp_s, 1) if prompt_n and pp_s and pp_s > 0 else None,
-               "predicted_n": generated, "predicted_ms": predicted_ms,
-               "predicted_per_token_ms": round(seconds * 1000 / generated, 3)
-               if generated and seconds is not None else None,
-               "predicted_per_second": round(generated / seconds, 1)
-               if generated and seconds and seconds > 0 else None}
+    if pp_s is not None:
+        timings["prefill_ms"] = pp_s * 1000
+    timings.update({"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": prompt_ms,
+                    "prompt_per_token_ms": round(prompt_ms / prompt_n, 3)
+                    if prompt_n and prompt_ms is not None else None,
+                    "prompt_per_second": round(prompt_n / pp_s, 1)
+                    if prompt_n and pp_s and pp_s > 0 else None,
+                    "predicted_n": generated, "predicted_ms": predicted_ms,
+                    "predicted_per_token_ms": round(seconds * 1000 / (generated - 1), 3)
+                    if generated > 1 and seconds is not None else None,
+                    "predicted_per_second": round((generated - 1) / seconds, 1)
+                    if generated > 1 and seconds and seconds > 0 else None})
     rounds = row.get("rounds")
     if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 0 and generated > 1:
         accepted = (generated - 1) - rounds
         if accepted >= 0:
             timings["draft_n_accepted"] = accepted
         timings["draft_rounds"] = rounds
-    for key in ("setup_s", "wall_s", "tau", "draft_tp"):
-        if _number(row.get(key)) is not None:
-            timings[key] = row[key]
     if _number(row.get("ms")) is not None:
         timings["ms_per_round"] = row["ms"]
     if isinstance(row.get("prefill"), int) and not isinstance(row.get("prefill"), bool):
